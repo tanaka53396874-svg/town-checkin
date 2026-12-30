@@ -380,7 +380,11 @@
     const SUPABASE_KEY = 'sb_publishable_2yG5Wf27ihXU1QDqCr3c-w_N8M-ZNp3';
 
     // 町丁目制覇側でデプロイした読み取り専用Edge FunctionのURLを設定します。
-    const STEP_READ_FUNCTION_URL = 'https://zinykdjisortaxuixnbi.supabase.co/functions/v1/read-step-higher';
+    // 歩数データ専用：STEP HIGHERプロジェクト（町丁目制覇本体の接続先は変更しません）
+    const STEP_SUPABASE_URL = 'https://lodgpydrwbbqnogshjir.supabase.co';
+    const STEP_SUPABASE_KEY = 'sb_publishable_2m9HkObR_Nf_-OxtpLHb4Q_-uROIako';
+    const stepSupabaseClient = supabase.createClient(STEP_SUPABASE_URL, STEP_SUPABASE_KEY);
+    let stepUser = null;
     const AREA_IDS = ['tama', 'chiba'];
     const VISIT_GEOJSON = 'tama_chiba_towns.geojson';
     const OLD_STORAGE_KEY = 'townCheckinVisitsV1';
@@ -726,6 +730,10 @@
 
         await applySession(data.session);
 
+        // STEP HIGHER側のログイン状態も復元（別プロジェクトの認証です）
+        const { data: stepSessionData } = await stepSupabaseClient.auth.getSession();
+        stepUser = stepSessionData?.session?.user || null;
+
         supabaseClient.auth.onAuthStateChange((event, session) => {
             setTimeout(function() {
                 applySession(session);
@@ -796,13 +804,25 @@
                 'ログインできませんでした。\n' +
                 'メールアドレスとパスワードを確認してください。'
             );
+            return;
         }
+
+        // 同じメールアドレス・パスワードでSTEP HIGHERにもログイン
+        const { data: stepData, error: stepError } = await stepSupabaseClient.auth.signInWithPassword({ email, password });
+        if (stepError) {
+            console.error('STEP HIGHER login error:', stepError);
+            alert('町丁目制覇にはログインできましたが、STEP HIGHERへのログインに失敗しました。STEP HIGHER側にも同じメールアドレス・パスワードで登録されているか確認してください。\n' + stepError.message);
+            return;
+        }
+        stepUser = stepData.user;
     }
 
     async function logout() {
         closeSettings();
 
         const { error } = await supabaseClient.auth.signOut();
+        await stepSupabaseClient.auth.signOut();
+        stepUser = null;
 
         if (error) {
             console.error(error);
@@ -1342,16 +1362,13 @@
             if(notes.error)throw notes.error;if(goals.error)throw goals.error;
             healthNotes=Object.fromEntries((notes.data||[]).map(r=>[r.entry_date,r]));
             healthGoals=goals.data||[];
-            if(!STEP_READ_FUNCTION_URL){message.textContent='歩数連携のURLが未設定です。体重・メモは利用できます。';healthSteps={};}
-            else{
-                const {data:{session}}=await supabaseClient.auth.getSession();
-                if(!session)throw new Error('ログインし直してください');
-                const res=await fetch(STEP_READ_FUNCTION_URL,{headers:{'Authorization':'Bearer '+session.access_token,'apikey':SUPABASE_KEY}});
-                if(!res.ok)throw new Error('歩数取得エラー（HTTP '+res.status+'）');
-                const payload=await res.json();
-                healthSteps=Object.fromEntries((payload.days||[]).map(r=>[r.step_date,Number(r.steps)]));
-                message.textContent='歩数：'+Object.keys(healthSteps).length+'日分を取得しました（昨日まで）';
-            }
+            const { data: stepAuth } = await stepSupabaseClient.auth.getSession();
+            if(!stepAuth?.session || !stepUser) throw new Error('STEP HIGHERへのログイン状態を確認できません。いったんログアウトして再ログインしてください。');
+            const { data: stepRows, error: stepReadError } = await stepSupabaseClient
+                .from('daily_steps').select('step_date,steps').gte('step_date',HEALTH_START).order('step_date',{ascending:true});
+            if(stepReadError) throw stepReadError;
+            healthSteps=Object.fromEntries((stepRows||[]).map(r=>[r.step_date,Number(r.steps)]));
+            message.textContent='歩数：'+Object.keys(healthSteps).length+'日分を取得しました（STEP HIGHER）';
         }catch(e){console.error(e);message.textContent='読み込みに失敗しました：'+e.message;}
         renderHealth();
     }
@@ -1403,12 +1420,14 @@
         const raw=document.getElementById('healthManualSteps').value.trim();
         if(raw===''||!Number.isFinite(Number(raw))||!Number.isInteger(Number(raw))||Number(raw)<0||Number(raw)>200000)return alert('歩数は0～200,000の整数で入力してください');
         if(healthSelectedDate>fmtDate(new Date()))return alert('未来の日付には保存できません');
-        const {data:{session},error:sessionError}=await supabaseClient.auth.getSession();
-        if(sessionError||!session)return alert('ログインセッションを確認できません。再ログインしてください。');
-        const saveUrl=SUPABASE_URL+'/functions/v1/save-manual-step-higher';
-        const response=await fetch(saveUrl,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+session.access_token,'apikey':SUPABASE_KEY},body:JSON.stringify({date:healthSelectedDate,steps:Number(raw)})});
-        let result={};try{result=await response.json();}catch(e){}
-        if(!response.ok)return alert('歩数の保存に失敗しました：'+(result.error||('HTTP '+response.status)));
+        const {data:{session:stepSession},error:sessionError}=await stepSupabaseClient.auth.getSession();
+        if(sessionError||!stepSession||!stepUser)return alert('STEP HIGHERのログインセッションを確認できません。いったんログアウトして再ログインしてください。');
+        // 既存日の歩数だけ更新し、階数・適用済み数など他の列は変更しない
+        const {error:saveError}=await stepSupabaseClient.from('daily_steps').upsert(
+            {user_id:stepUser.id,step_date:healthSelectedDate,steps:Number(raw),updated_at:new Date().toISOString()},
+            {onConflict:'user_id,step_date'}
+        );
+        if(saveError)return alert('歩数の保存に失敗しました：'+saveError.message);
         healthSteps[healthSelectedDate]=Number(raw);document.getElementById('healthDetailSteps').textContent='現在の歩数：'+nfmt(Number(raw))+'歩（目標 '+nfmt(dayGoal(healthSelectedDate))+'歩）';renderHealth();alert('歩数を保存・更新しました。');
     }
     async function saveHealthNote(){
