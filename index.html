@@ -1403,9 +1403,12 @@
         const raw=document.getElementById('healthManualSteps').value.trim();
         if(raw===''||!Number.isFinite(Number(raw))||!Number.isInteger(Number(raw))||Number(raw)<0||Number(raw)>200000)return alert('歩数は0～200,000の整数で入力してください');
         if(healthSelectedDate>fmtDate(new Date()))return alert('未来の日付には保存できません');
-        const row={user_id:currentUser.id,step_date:healthSelectedDate,steps:Number(raw),flights_climbed:0,updated_at:new Date().toISOString()};
-        const {error}=await supabaseClient.from('daily_steps').upsert(row,{onConflict:'user_id,step_date'});
-        if(error)return alert('歩数の保存に失敗しました：'+error.message+'\nSupabaseのdaily_stepsテーブルに、ログインユーザーが自分のuser_idの行をINSERT/UPDATEできるRLSポリシーが必要です。');
+        const {data:{session},error:sessionError}=await supabaseClient.auth.getSession();
+        if(sessionError||!session)return alert('ログインセッションを確認できません。再ログインしてください。');
+        const saveUrl=SUPABASE_URL+'/functions/v1/save-manual-step-higher';
+        const response=await fetch(saveUrl,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+session.access_token,'apikey':SUPABASE_KEY},body:JSON.stringify({date:healthSelectedDate,steps:Number(raw)})});
+        let result={};try{result=await response.json();}catch(e){}
+        if(!response.ok)return alert('歩数の保存に失敗しました：'+(result.error||('HTTP '+response.status)));
         healthSteps[healthSelectedDate]=Number(raw);document.getElementById('healthDetailSteps').textContent='現在の歩数：'+nfmt(Number(raw))+'歩（目標 '+nfmt(dayGoal(healthSelectedDate))+'歩）';renderHealth();alert('歩数を保存・更新しました。');
     }
     async function saveHealthNote(){
